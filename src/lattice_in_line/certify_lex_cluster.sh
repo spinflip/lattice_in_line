@@ -49,7 +49,7 @@
 #   FINAL_SYM      symmetry for the cross-check CNF          (reversal)
 #   EDGES_MODULE   J1 table module                           (cluster_edges.py)
 #   J2_EDGES_MODULE J2 table module for a named J2          (cluster_edges_NNN.py)
-#   CERT           path to bandwidth_certifier.py            (./bandwidth_certifier.py)
+#   CERT           path to certifier.py            (./certifier.py)
 #   PYTHON         interpreter                               (python3)
 #   RESUME         1 = resume an interrupted sweep on re-run: already-certified
 #                  caps skip the expensive phases 0-1 (pending cross-check and
@@ -84,7 +84,7 @@ if [[ "$J2" != /* && -f "$ORIG_PWD/$J2" ]]; then
 fi
 
 PYTHON="${PYTHON:-python3}"
-CERT="${CERT:-./bandwidth_certifier.py}"
+CERT="${CERT:-./certifier.py}"
 DATA_DIR="${DATA_DIR:-$HOME/lattice_in_line_data}"
 STATE_DIR="${STATE_DIR:-$DATA_DIR/bw_run_${J1}}"
 EDGES_MODULE="${EDGES_MODULE:-cluster_edges.py}"

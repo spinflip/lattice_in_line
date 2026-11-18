@@ -1,4 +1,4 @@
-"""certify.core — shared foundation for the bandwidth certifier: graph
+"""certify.core — shared foundation for the certifier: graph
 loading, elementary graph routines, combinatorial lower bounds, and the
 resumable State file. No solver dependencies (stdlib only)."""
 from __future__ import annotations
@@ -259,7 +259,7 @@ class State:
     def record_unsat(self, k, proof):
         def fn(st):
             cur = st["unsat"].get(str(k))
-            rank = {"math": 0, "cpsat": 1, "xsat": 2, "drat": 3}
+            rank = {"math": 0, "cpsat": 1, "sat": 1, "xsat": 2, "drat": 3}
             if cur is None or rank[proof] > rank.get(cur, -1):
                 st["unsat"][str(k)] = proof
                 st["history"].append({"t": time.time(), "event": "unsat",

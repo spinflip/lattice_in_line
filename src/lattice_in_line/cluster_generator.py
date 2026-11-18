@@ -1625,7 +1625,7 @@ def validate_neighbor_shell_graph(n_sites: int, edges: Sequence[Edge]) -> Dict[s
 
 def print_edge_list(edges: Sequence[Edge], header_lines: Sequence[str] = ()) -> None:
     """Whitespace ``u v`` edge list (0-indexed), directly consumable as a
-    bandwidth-certifier ``--j2-file``. Header lines are emitted as ``#`` comments."""
+    certifier ``--j2-file``. Header lines are emitted as ``#`` comments."""
     for line in header_lines:
         print(f"# {line}")
     for i, j in edges:
@@ -2412,7 +2412,7 @@ def parse_args() -> argparse.Namespace:
         default="python",
         help=(
             "Output format. 'edgelist' prints a whitespace 'u v' 0-indexed edge "
-            "list (a bandwidth-certifier --j2-file)."
+            "list (a certifier --j2-file)."
         ),
     )
 

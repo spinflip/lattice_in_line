@@ -2,7 +2,7 @@
 edgelist output round-trip consistently."""
 import pytest
 
-import lattice_in_line.bandwidth_certifier as bc
+import lattice_in_line.certifier as bc
 import lattice_in_line.cluster_generator as cg
 
 

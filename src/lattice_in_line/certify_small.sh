@@ -36,7 +36,8 @@ esac
 RUNPREFIX=bw; [[ "$MODE" == "cutwidth" ]] && RUNPREFIX=cw
 
 # Per-mode budgets (see certify_large.sh for the rationale): cutwidth favours the
-# SA heuristic and shortens each CP-SAT decision (its UNSAT side rarely closes).
+# SA heuristic and shortens each CP-SAT decision (the lower bound comes from
+# the subset proofs, 300s per decision on all CPUS cores).
 if [[ "$MODE" == "cutwidth" ]]; then
   TIME_HEUR_D=7200       # 2h SA (the workhorse)
   TIME_PER_K_D=1800      # 30min per CP-SAT decision

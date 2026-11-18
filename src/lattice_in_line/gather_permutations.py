@@ -31,7 +31,7 @@ from typing import Dict, List, Optional
 
 from .cluster_edges import CLUSTER_EDGES
 from .bandwidth_heuristics_benchmark import normalize_edges
-from .bandwidth_certifier import bandwidth_of, cutwidth_of, total_range
+from .certifier import bandwidth_of, cutwidth_of, total_range
 
 MODES = {
     "cw": {"prefix": "cw_run_", "suffix": "__cw", "objective": "cutwidth"},

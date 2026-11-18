@@ -1668,3 +1668,4 @@ CLUSTER_EDGES: Dict[str, EdgeList] = {
 #   heavyHex99: molecular / no lattice recipe
 #   icosa: molecular / no lattice recipe
 #   icosidodeca: molecular / no lattice recipe
+#   kagomeYcyl344_15x16s: molecular / no lattice recipe

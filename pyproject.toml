@@ -32,7 +32,7 @@ all = ["matplotlib", "ortools", "python-sat", "pynauty", "scipy"]
 [project.scripts]
 lil-cluster-generator = "lattice_in_line.cluster_generator:main"
 lil-heavy-hex-generator = "lattice_in_line.heavy_hex_generator:main"
-lil-bandwidth-certifier = "lattice_in_line.bandwidth_certifier:main"
+lil-certifier = "lattice_in_line.certifier:main"
 lil-fiedler-ordering = "lattice_in_line.fiedler_ordering:main"
 lil-build-nnn-tables = "lattice_in_line.build_cluster_edges_NNN:main"
 lil-bandwidth-benchmark = "lattice_in_line.bandwidth_heuristics_benchmark:main"

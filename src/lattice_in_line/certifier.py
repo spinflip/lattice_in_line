@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-bandwidth_certifier.py — certified minimum-bandwidth computation for the
+certifier.py — certified minimum-bandwidth computation for the
 clusters in cluster_edges.py (or any edge list).
 
 Certification model
@@ -27,37 +27,37 @@ filesystem.
 Typical campaign on a big machine / cluster
 -------------------------------------------
   # 1. structural info + combinatorial lower bounds
-  python bandwidth_certifier.py info --cluster pyrochlore128
+  python certifier.py info --cluster pyrochlore128
 
   # 2. hammer the upper bound (uses all cores given)
-  python bandwidth_certifier.py heuristic --cluster pyrochlore128 \
+  python certifier.py heuristic --cluster pyrochlore128 \
          --time 3600 --procs 40
 
   # 3. optimization pass: improves UB and raises a proven LB
-  python bandwidth_certifier.py optimize --cluster pyrochlore128 \
+  python certifier.py optimize --cluster pyrochlore128 \
          --time 7200 --workers 16
 
   # 4. decision ladder, farmed: run many of these concurrently with
   #    different --k (SAT side: k = UB-1 descending; UNSAT side: k = LB asc.)
-  python bandwidth_certifier.py decide --cluster pyrochlore128 --k 45 \
+  python certifier.py decide --cluster pyrochlore128 --k 45 \
          --time 86400 --workers 16
-  python bandwidth_certifier.py decide --cluster pyrochlore128 --k 29 \
+  python certifier.py decide --cluster pyrochlore128 --k 29 \
          --time 86400 --workers 16
 
   #    or let one process walk the ladder from both ends:
-  python bandwidth_certifier.py ladder --cluster pyrochlore128 \
+  python certifier.py ladder --cluster pyrochlore128 \
          --time-per-k 14400 --workers 16
 
   # 5. final certificate for the decisive UNSAT:
-  python bandwidth_certifier.py cnf --cluster pyrochlore128 --k 41 \
+  python certifier.py cnf --cluster pyrochlore128 --k 41 \
          --out pyro128_k41.cnf
   kissat pyro128_k41.cnf proof.drat        # exit 20 = UNSAT
   drat-trim pyro128_k41.cnf proof.drat     # verify proof
-  python bandwidth_certifier.py record-unsat --cluster pyrochlore128 \
+  python certifier.py record-unsat --cluster pyrochlore128 \
          --k 41 --proof drat
 
   # 6. anytime:
-  python bandwidth_certifier.py status --cluster pyrochlore128
+  python certifier.py status --cluster pyrochlore128
 
 Symmetry breaking
 -----------------
@@ -92,7 +92,7 @@ from collections import deque
 
 # --------------------------------------------------------------------
 # Foundation (State, graph loading, bounds) now lives in certify.core;
-# re-exported so the CLI, ./bandwidth_certifier.py script runs, and any
+# re-exported so the CLI, ./certifier.py script runs, and any
 # importers keep working unchanged.
 # --------------------------------------------------------------------
 if __package__ in (None, ""):  # bare-script run: make the package importable
@@ -768,7 +768,7 @@ def cmd_cnf(args):
     print(f"wrote {args.out}: {nv} vars, {nc} clauses (symmetry: {note})")
     print(f"run:    kissat {args.out} proof.drat       (exit 20 = UNSAT)")
     print(f"verify: drat-trim {args.out} proof.drat")
-    print(f"then:   bandwidth_certifier.py record-unsat --cluster {args.cluster} "
+    print(f"then:   certifier.py record-unsat --cluster {args.cluster} "
           f"--k {args.k} --proof drat")
     print(f"if SAT: kissat prints a model; decode with the `decode` subcommand")
 
@@ -788,6 +788,19 @@ def cmd_verify_unsat(args):
     archives the CNF and a DRAT proof for later third-party verification."""
     n, edges = get_graph(args)
     st = State(args.state_dir, args.cluster or "edgefile", n, edges)
+    # Memory guard. The formula has one binary clause per bond and per pair of
+    # positions more than k apart; it is held by this process, by both solver
+    # processes and by both solvers: measured ~500 bytes per clause in total
+    # (kagomeYcyl192, k=7: 12.8M clauses, 5.9 GB peak). Skip instead of dying
+    # of OOM; the certification then stands at the CP-SAT level.
+    k = args.k
+    need = 600 * len(edges) * (n * n - n * (2 * k + 1) + k * (k + 1))
+    ram = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    if need > ram:
+        print(f"[verify-unsat k={k}] skipped (memory): the SAT formula needs "
+              f"about {need / 2**30:.0f} GB, this machine has "
+              f"{ram / 2**30:.0f} GB")
+        return
     res, lab, agree, note = crosscheck_unsat(
         n, edges, args.k, args.time, fix_label1=args.fix_label1,
         symmetry=args.symmetry, proof_out=args.proof_out, cnf_out=args.cnf_out)
@@ -3059,8 +3072,92 @@ def cutwidth_of(lab, edges):
     return mx
 
 
+def congestion_cut_lb(nc, load, q=1):
+    """Isoperimetric bound from a routing: if one unit of flow can be sent
+    between every unordered pair of nc vertices with at most `load` flow on
+    any edge, every k-subset S has |boundary(S)| * load >= k*(nc-k) (each
+    separated pair's flow crosses the boundary at least once). Evaluated at the
+    (block-)cut closest to the middle."""
+    k = ((nc // q) // 2) * q
+    if k <= 0 or load <= 0:
+        return 0
+    # small slack guards the ceil against float noise in the load
+    return math.ceil(k * (nc - k) / load - 1e-6)
+
+
+def cutwidth_congestion_lb(n, edges, q=1):
+    """Congestion lower bound with shortest-path routing: the maximum edge
+    load is the largest (unnormalized) edge betweenness. Plain cutwidth is at
+    least the cutwidth of every connected component; the blocked variant
+    (q > 1) is only evaluated on connected graphs."""
+    import networkx as nx
+    G = nx.Graph()
+    G.add_nodes_from(range(n))
+    G.add_edges_from(edges)
+    comps = [G.subgraph(c) for c in nx.connected_components(G)]
+    if q > 1 and len(comps) > 1:
+        return 0
+    lb = 0
+    for H in comps:
+        if H.number_of_edges() == 0:
+            continue
+        load = max(nx.edge_betweenness_centrality(H, normalized=False).values())
+        lb = max(lb, congestion_cut_lb(H.number_of_nodes(), load, q))
+    return lb
+
+
+def cutwidth_flow_lb(n, edges, q=1):
+    """Congestion lower bound with OPTIMAL routing: an LP (scipy/HiGHS) finds
+    the fractional all-pairs routing of minimum maximum edge load, which is
+    never worse than shortest-path routing and strictly better on anisotropic
+    clusters. Connected graphs only. Flows are aggregated per source, so the
+    LP has n*2|E| variables. Returns (lower bound, max edge load); the load is
+    recomputed from the returned flows, which are checked for conservation, so
+    the bound rests on an explicit routing and not on the LP's objective."""
+    import numpy as np
+    from scipy.optimize import linprog
+    from scipy.sparse import coo_matrix
+    m = len(edges)
+    eu = np.array([u for u, _ in edges])
+    ev = np.array([v for _, v in edges])
+    tail = np.concatenate([eu, ev])               # arc a < m: u->v; a >= m: v->u
+    head = np.concatenate([ev, eu])
+    na = 2 * m
+    nv = n * na + 1                               # + the max-load variable
+    src = np.repeat(np.arange(n), na)
+    col = np.arange(n * na)
+    t, h = np.tile(tail, n), np.tile(head, n)
+    # conservation: every vertex v != s receives one unit from source s
+    rows = np.concatenate([src * n + h, src * n + t])
+    cols = np.concatenate([col, col])
+    vals = np.concatenate([np.ones(n * na), -np.ones(n * na)])
+    keep = np.concatenate([h != src, t != src])
+    a_eq = coo_matrix((vals[keep], (rows[keep], cols[keep])),
+                      shape=(n * n, nv)).tocsr()
+    b_eq = np.ones(n * n)
+    b_eq[np.arange(n) * n + np.arange(n)] = 0.0   # empty rows (v == s)
+    # each unordered pair is routed in both directions: load = flow / 2
+    e_of = np.tile(np.concatenate([np.arange(m), np.arange(m)]), n)
+    a_ub = coo_matrix(
+        (np.concatenate([np.ones(n * na), -2.0 * np.ones(m)]),
+         (np.concatenate([e_of, np.arange(m)]),
+          np.concatenate([col, np.full(m, nv - 1)]))), shape=(m, nv)).tocsr()
+    cost = np.zeros(nv)
+    cost[-1] = 1.0
+    res = linprog(cost, A_ub=a_ub, b_ub=np.zeros(m), A_eq=a_eq, b_eq=b_eq,
+                  bounds=(0, None), method="highs")
+    if res.status != 0:
+        sys.exit(f"flow LP failed: {res.message}")
+    f = np.maximum(res.x[:-1], 0.0)
+    resid = float(np.abs(a_eq[:, :-1] @ f - b_eq).max())
+    if resid > 1e-7:
+        sys.exit(f"flow LP: conservation residual {resid:.2e} too large")
+    load = float(np.bincount(e_of, weights=f, minlength=m).max()) / 2.0
+    return congestion_cut_lb(n, load, q), load
+
+
 def cutwidth_math_lb(n, edges, q=1):
-    """Cheap valid lower bound on the cutwidth: the best of three.
+    """Cheap valid lower bound on the cutwidth: the best of four.
 
     - ceil(maxdeg/2): the max-degree vertex splits its edges left/right of its
       own position, so the busier side carries >= ceil(deg/2). For blocked
@@ -3073,6 +3170,11 @@ def cutwidth_math_lb(n, edges, q=1):
       so every ordering's middle cut gives cutwidth >= lambda2*floor(n/2)*
       ceil(n/2)/n. One Laplacian eigenvalue; on dense graphs this is often far
       stronger than what the CP-SAT UNSAT ladder can prove in hours.
+    - congestion (cutwidth_congestion_lb): route every vertex pair along its
+      shortest paths; the middle cut carries at least floor(n/2)*ceil(n/2)
+      units of that flow, so cutwidth >= floor(n/2)*ceil(n/2) / (max edge
+      betweenness). Much stronger than the spectral term on lattices (tori,
+      cylinders), where the spectral bound is off by a constant factor.
 
     With q > 1 the bound applies to the BLOCKED cutwidth (supersites of q
     vertices): block-cuts split the vertex set at multiples of q only, so the
@@ -3104,7 +3206,7 @@ def cutwidth_math_lb(n, edges, q=1):
                 lb = max(lb, math.ceil(lam2 * k * (n - k) / n - 1e-6))
     except ImportError:                       # numpy absent: skip spectral term
         pass
-    return lb
+    return max(lb, cutwidth_congestion_lb(n, edges, q))
 
 
 class CutwidthState(State):
@@ -3849,6 +3951,12 @@ def cmd_cw_run(args):
                 print(f"[cw] heuristic ended with constraint violation {vi}; "
                       f"no upper bound recorded (CP-SAT searches from scratch)")
         cur = st.read()
+    if q == 1 and args.subset_time > 0 and cur["best_labeling"] is not None:
+        # one single-threaded SAT solver per core: use the larger core count
+        cw_subset_ladder(st, n, edges, args.subset_time,
+                         max(args.workers, args.procs), args.verify_time,
+                         drat=args.drat, bottom_up=args.subset_bottom_up)
+        cur = st.read()
     # Overall wall-clock budget for the whole ladder. Without it, a wide window
     # (dense graph) marches through dozens of decisions at up to time_per_k each
     # -> tens of hours. ladder_time <= 0 means unlimited (old behaviour).
@@ -3941,6 +4049,250 @@ def cmd_cw_decide(args):
         st.record_labeling(lab, f"cw-decide(c={args.k})")
     elif res == "UNSAT":
         st.record_unsat(args.k, "cpsat")
+    lb, ub = State.window(st.read())
+    print(f"[cw] window now [{lb},{ub}]")
+
+
+def cmd_cw_flow_lb(args):
+    n, edges = get_graph(args)
+    q, _min_intra, _per_block = _cw_q(args, edges)
+    st = cw_state(args, n, edges)
+    lbm = cutwidth_math_lb(n, edges, q)
+    t0 = time.time()
+    lb, load = cutwidth_flow_lb(n, edges, q)
+    print(f"[cw-flow-lb] {n} sites, {len(edges)} edges: optimal routing has "
+          f"max edge load {load:.4f} -> cutwidth >= {lb} "
+          f"(other math bounds: {lbm})  ({time.time() - t0:.1f}s)")
+    lb = max(lb, lbm)
+    st.record_math_lb(lb)
+    if lb > 1:
+        st.record_unsat(lb - 1, "math")
+    lo, ub = State.window(st.read())
+    print(f"[cw] window now [{lo},{ub}]")
+
+
+def build_cnf_subset(n, edges, k, T, fix0=False, site_order=None):
+    """CNF for "some k-subset S of the vertices has at most T boundary edges".
+    Variables 1..n: v+1 true <=> v in S; n+1..n+|E|: edge i crosses the cut;
+    the rest are totalizer auxiliaries. fix0 forces vertex 0 into S (valid when
+    the graph is vertex-transitive, or at 2k = n by complement symmetry).
+    The two counters add their inputs up in the order given: the edges as
+    listed and the sites in site_order (default 0..n-1). The order does not
+    change the meaning, but the solving time strongly (see subset_orders).
+    Returns (clauses, nvars)."""
+    from pysat.card import CardEnc, EncType
+    m = len(edges)
+    clauses = [[1]] if fix0 else []
+    for i, (u, v) in enumerate(edges):
+        clauses.append([-(u + 1), v + 1, n + 1 + i])
+        clauses.append([u + 1, -(v + 1), n + 1 + i])
+    size = CardEnc.equals(lits=[v + 1 for v in site_order or range(n)],
+                          bound=k, top_id=n + m, encoding=EncType.totalizer)
+    top = max(n + m, size.nv)
+    cut = CardEnc.atmost(lits=list(range(n + 1, n + m + 1)), bound=T,
+                         top_id=top, encoding=EncType.totalizer)
+    return clauses + size.clauses + cut.clauses, max(top, cut.nv)
+
+
+def subset_orders(n, edges, lab):
+    """Two orders (site_order, edge_order) for the counters of the subset CNF.
+    The solving time depends on the order by orders of magnitude and no single
+    order is fast on every lattice, so the ladder tries both. Neither depends
+    on the vertex labels:
+    - layout: sites by position in the layout lab, edges by the positions of
+      their ends;
+    - clique walk: the edges of each maximal clique (triangle, tetrahedron)
+      kept together, the cliques visited depth-first along shared sites, and
+      the sites in order of first appearance."""
+    import networkx as nx
+    by_layout = sorted(range(n), key=lambda v: lab[v])
+    layout = sorted(edges, key=lambda e: sorted((lab[e[0]], lab[e[1]])))
+    left = {frozenset(e): e for e in edges}
+    groups = []
+    for c in sorted(nx.find_cliques(nx.Graph(edges)),
+                    key=lambda c: (-len(c), sorted(c))):
+        c = sorted(c)
+        grp = [left.pop(frozenset((u, v))) for i, u in enumerate(c)
+               for v in c[i + 1:] if frozenset((u, v)) in left]
+        if grp:
+            groups.append(grp)
+    sites = [sorted({x for e in g for x in e}) for g in groups]
+    at = {}
+    for i, ss in enumerate(sites):
+        for x in ss:
+            at.setdefault(x, []).append(i)
+    seen, walk = set(), []
+    for root in range(len(groups)):
+        todo = [root]
+        while todo:
+            i = todo.pop()
+            if i in seen:
+                continue
+            seen.add(i)
+            walk += groups[i]
+            todo += [j for x in sites[i][::-1] for j in at[x][::-1]
+                     if j not in seen]
+    first_seen = list(dict.fromkeys(x for e in walk for x in e))
+    first_seen += [v for v in range(n) if v not in set(first_seen)]
+    return [(by_layout, layout), (first_seen, walk)]
+
+
+def _subset_proc(conn, job):
+    from pysat.solvers import Solver
+    n, edges, k, T, fix0, site_order = job
+    clauses, _ = build_cnf_subset(n, edges, k, T, fix0, site_order)
+    with Solver(name="cadical153", bootstrap_with=clauses) as s:
+        if not s.solve():
+            conn.send(("UNSAT", None))
+            return
+        model = s.get_model()
+    conn.send(("SAT", sum((model[u] > 0) != (model[v] > 0) for u, v in edges)))
+
+
+def _subset_jobs(jobs, workers, time_limit, decided):
+    """Run every subset decision in its own process, `workers` at a time, and
+    kill it at time_limit: python-sat cannot interrupt CaDiCaL, so the process
+    is the only handle on its running time. Yields (job, verdict, boundary) as
+    decisions finish, "UNKNOWN" for a killed one; closing the generator kills
+    whatever is still running. A job whose size k is in `decided` (filled by
+    the caller) is not started."""
+    from multiprocessing.connection import wait
+    pending, running = jobs[::-1], {}
+    try:
+        while pending or running:
+            while pending and len(running) < workers:
+                job = pending.pop()
+                if job[2] in decided:
+                    continue
+                recv, send = mp.Pipe(duplex=False)
+                proc = mp.Process(target=_subset_proc, args=(send, job))
+                proc.start()
+                send.close()
+                running[recv] = (proc, job, time.time() + time_limit)
+            for conn in wait(list(running), timeout=1.0):
+                proc, job, _ = running.pop(conn)
+                verdict, b = conn.recv()
+                proc.join()
+                yield job, verdict, b
+            for conn, (proc, job, deadline) in list(running.items()):
+                if time.time() > deadline:
+                    del running[conn]
+                    proc.terminate()
+                    proc.join()
+                    yield job, "UNKNOWN", None
+    finally:
+        for proc, _, _ in running.values():
+            proc.terminate()
+            proc.join()
+
+
+def cw_subset_ladder(st, n, edges, time_limit, workers, verify_time,
+                     drat=False, start=None, bottom_up=False):
+    """Raise the cutwidth lower bound by subset proofs: the first k sites of any
+    ordering form a k-subset, so if no k-subset has <= T boundary edges then
+    cutwidth >= T + 1. Steps T down from ub - 1 and tries every size k in
+    [n/5, n/2] in parallel (CaDiCaL, time_limit each), stopping at the first
+    UNSAT. Every size is tried under the first order of subset_orders, then
+    the sizes still undecided under the second. That verdict is re-solved
+    with Glucose (verify_time; 0 skips): both
+    UNSAT -> "xsat", otherwise "sat" (one solver). drat=True archives the CNF
+    and Glucose's DRAT proof next to the state file. start lowers the first
+    threshold tried (default ub - 1), e.g. to lb for the cheapest proof.
+    bottom_up=True instead climbs from T = lb, recording every proof, until a
+    threshold yields none: for wide windows, where the proofs near ub are out
+    of reach and stepping down would spend time_limit on each of them."""
+    cur = st.read()
+    lb, ub = State.window(cur)
+    if ub is None or lb >= ub:
+        return
+    orb = orbit_representatives(n, edges)
+    vt = orb is not None and orb[1] == 1
+    lab = cur["best_labeling"]
+    cuts = [sum((lab[u] <= c) != (lab[v] <= c) for u, v in edges)
+            for c in range(n + 1)]
+    ks = range(max(1, n // 5), n // 2 + 1)
+    phi_ub = {k: min(cuts[k], cuts[n - k]) for k in ks}   # prefixes / suffixes
+    print(f"[cw-subset] window [{lb},{ub}], subset sizes {ks[0]}..{ks[-1]}, "
+          f"{time_limit:.0f}s per decision on {workers} procs; vertex 0 fixed "
+          + ("for every size (vertex-transitive)" if vt else "only at 2k = n"))
+    orders = subset_orders(n, edges, lab)
+    t0 = time.time()
+    top = ub - 1 if start is None else min(start, ub - 1)
+    proven = False
+    for T in (range(lb, ub) if bottom_up else range(top, lb - 1, -1)):
+        sizes = [k for k in ks if phi_ub[k] > T]
+        jobs = [(n, order, k, T, vt or 2 * k == n, site_order)
+                for site_order, order in orders for k in sizes]
+        hit, decided, killed = None, set(), set()
+        decisions = _subset_jobs(jobs, workers, time_limit, decided)
+        for job, verdict, b in decisions:
+            print(f"[cw-subset]   boundary <= {T}, k={job[2]}, order "
+                  f"{1 + (job[1] is not orders[0][1])}: "
+                  + {"SAT": f"subset with boundary {b}", "UNSAT": "UNSAT",
+                     "UNKNOWN": "undecided (time limit)"}[verdict]
+                  + f"  ({time.time() - t0:.0f}s)", flush=True)
+            if verdict == "SAT":
+                phi_ub[job[2]] = b
+                decided.add(job[2])
+            elif verdict == "UNSAT":
+                hit = job[2]
+                break
+            else:
+                killed.add(job[2])
+        decisions.close()
+        print(f"[cw-subset] boundary <= {T}: {len(sizes)} sizes tried, "
+              f"{len(killed - decided - {hit})} undecided, "
+              + (f"UNSAT at k={hit}" if hit is not None else "no UNSAT")
+              + f"  ({time.time() - t0:.0f}s)")
+        if hit is None:
+            if bottom_up:
+                break
+            continue
+        proof = "sat"
+        if verify_time > 0:
+            fix0 = vt or 2 * hit == n
+            clauses, nvars = build_cnf_subset(n, job[1], hit, T, fix0, job[5])
+            verdict, _, proof_lines = pysat_solve(clauses, "glucose42",
+                                                  verify_time, want_proof=drat)
+            print(f"[cw-subset] glucose42 on k={hit}, boundary <= {T}: {verdict}")
+            if verdict == "SAT":
+                sys.exit("[cw-subset] SOLVERS DISAGREE (cadical153 UNSAT, "
+                         "glucose42 SAT); nothing recorded")
+            if verdict == "UNSAT":
+                proof = "xsat"
+            if verdict == "UNSAT" and drat:
+                base = os.path.join(os.path.dirname(st.path),
+                                    f"{st.name}_subset_c{T}_k{hit}")
+                write_dimacs(base + ".cnf", clauses, nvars,
+                             [f"no {hit}-subset with <= {T} boundary edges "
+                              f"=> cutwidth >= {T + 1}; n={n}, |E|={len(edges)}",
+                              "var v+1: vertex v in S; var n+1+i: edge i cut"
+                              ", edges in this order: "
+                              + " ".join(f"{u}-{v}" for u, v in job[1])
+                              + ("; vertex 0 fixed in S" if fix0 else "")])
+                with open(base + ".drat", "w") as f:
+                    f.write("\n".join(proof_lines) + "\n")
+                print(f"[cw-subset] CNF + DRAT archived at {base}.cnf/.drat")
+        st.record_unsat(T, proof)
+        proven = True
+        if not bottom_up:
+            break
+    if not proven:
+        print("[cw-subset] no subset proof within the budget; lower bound "
+              f"stays {lb}")
+
+
+def cmd_cw_subset_lb(args):
+    n, edges = get_graph(args)
+    q, _min_intra, _per_block = _cw_q(args, edges)
+    if q > 1:
+        sys.exit("cw-subset-lb supports only the plain cutwidth (--block 1)")
+    st = cw_state(args, n, edges)
+    if st.read()["best_labeling"] is None:
+        sys.exit("no layout known yet; run cw-run first")
+    cw_subset_ladder(st, n, edges, args.time, args.workers, args.verify_time,
+                     drat=args.drat, start=args.start,
+                     bottom_up=args.bottom_up)
     lb, ub = State.window(st.read())
     print(f"[cw] window now [{lb},{ub}]")
 
@@ -4370,6 +4722,17 @@ def main():
                    help="overall wall-clock budget for the CP-SAT decision "
                         "ladder (phase 4); <=0 means unlimited. Prevents a wide "
                         "cutwidth window from running for tens of hours.")
+    p.add_argument("--subset-time", type=float, default=0.0,
+                   help="seconds per subset-proof decision (cw-subset-lb) run "
+                        "between the heuristic and the CP-SAT ladder; 0 skips")
+    p.add_argument("--subset-bottom-up", action="store_true",
+                   help="subset proofs climb from the lower bound instead of "
+                        "stepping down from UB-1 (for wide windows)")
+    p.add_argument("--verify-time", type=float, default=3600.0,
+                   help="Glucose cross-check budget for a subset proof")
+    p.add_argument("--drat", action="store_true",
+                   help="archive the CNF and Glucose's DRAT proof of every "
+                        "subset proof next to the state file (can be large)")
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--procs", type=int, default=1)
     p.add_argument("--stall", type=float, default=None)
@@ -4379,6 +4742,24 @@ def main():
     p.add_argument("--time", type=float, default=300.0)
     p.add_argument("--workers", type=int, default=8)
     p.set_defaults(fn=cmd_cw_decide)
+    p = sub.add_parser("cw-flow-lb"); common(p); cwblock(p)
+    p.set_defaults(fn=cmd_cw_flow_lb)
+    p = sub.add_parser("cw-subset-lb"); common(p); cwblock(p)
+    p.add_argument("--time", type=float, default=300.0,
+                   help="seconds per subset decision")
+    p.add_argument("--verify-time", type=float, default=3600.0,
+                   help="Glucose cross-check budget (0 skips -> level 'sat')")
+    p.add_argument("--drat", action="store_true",
+                   help="archive the CNF and Glucose's DRAT proof of the "
+                        "decisive UNSAT next to the state file (can be large)")
+    p.add_argument("--start", type=int, default=None,
+                   help="first boundary threshold to try (default UB-1); the "
+                        "ladder steps down from it to the lower bound")
+    p.add_argument("--bottom-up", action="store_true",
+                   help="climb from the lower bound, one proof per unit, until "
+                        "a threshold yields none (for wide windows)")
+    p.add_argument("--workers", type=int, default=8)
+    p.set_defaults(fn=cmd_cw_subset_lb)
     p = sub.add_parser("cw-cnf"); common(p, needs_k=True); cwblock(p)
     p.add_argument("--out", required=True)
     p.set_defaults(fn=cmd_cw_cnf)

@@ -1,7 +1,7 @@
 """Fast, solver-free unit tests for the core pure-Python routines."""
 import numpy as np
 
-import lattice_in_line.bandwidth_certifier as bc
+import lattice_in_line.certifier as bc
 import lattice_in_line.cluster_graphs as cgraphs
 import lattice_in_line.cluster_generator as cg
 import lattice_in_line.fiedler_ordering as fo
@@ -336,6 +336,219 @@ def test_cutwidth_math_lb_is_valid_lower_bound():
         true = min(bc.cutwidth_of(list(p), E)
                    for p in itertools.permutations(range(1, n + 1)))
         assert bc.cutwidth_math_lb(n, E) <= true
+
+
+def test_cutwidth_congestion_lb_known_values_and_stored_layouts():
+    import re
+    import lattice_in_line.bandwidth_heuristics_benchmark as bhb
+    from lattice_in_line.cluster_edges import CLUSTER_EDGES
+    from lattice_in_line.permutations_sat_cw import CUSTOM_PERMUTATIONS
+    # 10x10 square torus: every edge carries 125 shortest-path units, the
+    # middle cut separates 50*50 pairs -> 20 (a band of 5 rows cuts exactly 20)
+    L = 10
+    torus = [(x * L + y, ((x + 1) % L) * L + y) for x in range(L) for y in range(L)]
+    torus += [(x * L + y, x * L + (y + 1) % L) for x in range(L) for y in range(L)]
+    assert bc.cutwidth_congestion_lb(L * L, torus) == 20
+    # complete graph: load 1 per edge -> floor(n^2/4), the exact cutwidth
+    K7 = [(i, j) for i in range(7) for j in range(i + 1, 7)]
+    assert bc.cutwidth_congestion_lb(7, K7) == 12
+    # disconnected: the bound of the best component (K4: 4), not of the union
+    two = [(i, j) for i in range(4) for j in range(i + 1, 4)] + [(4, 5), (5, 6)]
+    assert bc.cutwidth_congestion_lb(7, two) == 4
+    assert bc.cutwidth_congestion_lb(7, two, q=7) == 0     # blocked: skipped
+    # the bound may never exceed the cutwidth of a stored layout, nor the
+    # certified optimum recorded next to it
+    src = open(bc.__file__.replace("certifier.py",
+                                   "permutations_sat_cw.py")).read()
+    cert = {name: int(c) for c, name in re.findall(
+        r'certified optimal cutwidth = (\d+)[^\n]*\n\s*"(\w+)"', src)}
+    checked = 0
+    for name, perm in CUSTOM_PERMUTATIONS.items():
+        if name not in CLUSTER_EDGES:
+            continue
+        _nodes, edges = bhb.normalize_edges(CLUSTER_EDGES[name])
+        n = max(max(u, v) for u, v in edges) + 1
+        if n != len(perm) or n > 130:
+            continue
+        lb = bc.cutwidth_math_lb(n, edges)
+        for lab in ([perm[v] + 1 for v in range(n)],
+                    [sorted(perm, key=perm.get).index(v) + 1 for v in range(n)]):
+            assert lb <= bc.cutwidth_of(lab, edges), name
+        if name in cert:
+            assert lb <= cert[name], name
+        checked += 1
+    assert checked > 25 and len(cert) > 10
+
+
+def test_cutwidth_flow_lb_is_valid_and_dominates_shortest_paths():
+    import itertools
+    import random
+    import pytest
+    pytest.importorskip("scipy")
+    import lattice_in_line.bandwidth_heuristics_benchmark as bhb
+    from lattice_in_line.cluster_edges import CLUSTER_EDGES
+    rng = random.Random(3)
+    done = 0
+    while done < 12:
+        n = rng.randint(4, 7)
+        pool = [(i, j) for i in range(n) for j in range(i + 1, n)]
+        E = rng.sample(pool, rng.randint(n - 1, len(pool)))
+        if min(bc.bfs_dist(bc.adjacency(n, E), 0)) < 0:
+            continue                                   # LP needs a connected graph
+        true = min(bc.cutwidth_of(list(p), E)
+                   for p in itertools.permutations(range(1, n + 1)))
+        lb, load = bc.cutwidth_flow_lb(n, E)
+        assert bc.cutwidth_congestion_lb(n, E) <= lb <= true
+        done += 1
+    # anisotropic cluster: optimal routing beats shortest-path routing
+    _nodes, edges = bhb.normalize_edges(CLUSTER_EDGES["trillium48_3x2x2"])
+    lb, load = bc.cutwidth_flow_lb(48, edges)
+    assert bc.cutwidth_congestion_lb(48, edges) == 24 and lb == 29
+    assert abs(load - 20.0) < 1e-6
+
+
+def test_subset_cnf_matches_brute_force_boundaries():
+    import itertools
+    import random
+    import pytest
+    pytest.importorskip("pysat")
+
+    def sat(n, E, k, T, fix0=False):
+        clauses, nvars = bc.build_cnf_subset(n, E, k, T, fix0)
+        assert max(abs(x) for c in clauses for x in c) <= nvars
+        return bc.pysat_solve(clauses, "cadical153", 60)[0] == "SAT"
+
+    def phi(n, E, k, with0=False):
+        return min(sum((u in S) != (v in S) for u, v in E)
+                   for S in map(set, itertools.combinations(range(n), k))
+                   if not with0 or 0 in S)
+
+    rng = random.Random(5)
+    for _ in range(6):
+        n = rng.randint(5, 8)
+        pool = [(i, j) for i in range(n) for j in range(i + 1, n)]
+        E = rng.sample(pool, rng.randint(n, len(pool)))
+        for k in range(1, n):
+            f = phi(n, E, k)
+            for T in range(len(E)):
+                assert sat(n, E, k, T) == (f <= T)
+            # fixing vertex 0 changes the answer only as brute force says
+            f0 = phi(n, E, k, with0=True)
+            assert sat(n, E, k, f0, True) and (f0 == 0 or not sat(n, E, k, f0 - 1, True))
+            if 2 * k == n:
+                assert f0 == f                      # complement symmetry
+    ring = [(i, (i + 1) % 9) for i in range(9)]     # vertex-transitive
+    assert all(phi(9, ring, k, with0=True) == phi(9, ring, k) for k in range(1, 9))
+
+
+def test_cw_subset_ladder_closes_windows_and_archives_proof(tmp_path):
+    import os
+    import pytest
+    pytest.importorskip("pysat")
+    import lattice_in_line.bandwidth_heuristics_benchmark as bhb
+    from lattice_in_line.cluster_edges import CLUSTER_EDGES
+    from lattice_in_line.permutations_sat_cw import CUSTOM_PERMUTATIONS
+    # K6: cutwidth 9, reached only by the middle cut
+    k6 = [(i, j) for i in range(6) for j in range(i + 1, 6)]
+    st = bc.CutwidthState(str(tmp_path), "k6__cw", 6, k6)
+    st.record_labeling([1, 2, 3, 4, 5, 6], "test")
+    bc.cw_subset_ladder(st, 6, k6, 60, 2, 60, drat=True)
+    cur = st.read()
+    assert bc.State.window(cur) == (9, 9) and cur["unsat"]["8"] == "xsat"
+    for ext in (".cnf", ".drat"):
+        assert os.path.getsize(tmp_path / f"k6__cw_subset_c8_k3{ext}") > 0
+    bc.cw_subset_ladder(st, 6, k6, 60, 2, 60)       # closed window: no-op
+    assert st.read()["unsat"] == cur["unsat"]
+    # path: the subset bound cannot exceed the true cutwidth 1 -> nothing proven
+    path = [(i, i + 1) for i in range(9)]
+    sp = bc.CutwidthState(str(tmp_path), "path__cw", 10, path)
+    sp.record_labeling([3, 1, 2, 4, 5, 6, 7, 8, 9, 10], "test")   # cutwidth 2
+    bc.cw_subset_ladder(sp, 10, path, 60, 2, 60)
+    assert sp.read()["unsat"] == {} and bc.State.window(sp.read()) == (1, 2)
+    # C60 with the stored layout (cutwidth 11); single solver -> level "sat"
+    _nodes, edges = bhb.normalize_edges(CLUSTER_EDGES["C60"])
+    perm = CUSTOM_PERMUTATIONS["C60"]
+    sc = bc.CutwidthState(str(tmp_path), "C60__cw", 60, edges)
+    sc.record_labeling([perm[v] + 1 for v in range(60)], "test")
+    assert sc.read()["ub"] == 11
+    bc.cw_subset_ladder(sc, 60, edges, 120, 4, 0)
+    cur = sc.read()
+    assert bc.State.window(cur) == (11, 11) and cur["unsat"]["10"] == "sat"
+    # the DRAT archive is opt-in; start limits the ladder to lower thresholds
+    s2 = bc.CutwidthState(str(tmp_path), "k6b__cw", 6, k6)
+    s2.record_labeling([1, 2, 3, 4, 5, 6], "test")
+    bc.cw_subset_ladder(s2, 6, k6, 60, 2, 60, start=6)
+    assert bc.State.window(s2.read()) == (7, 9) and s2.read()["unsat"]["6"] == "xsat"
+    assert not [f for f in os.listdir(tmp_path) if f.startswith("k6b") and "subset" in f]
+    # bottom-up climbs from the lower bound and records every proof on the way
+    s3 = bc.CutwidthState(str(tmp_path), "k6c__cw", 6, k6)
+    s3.record_labeling([1, 2, 3, 4, 5, 6], "test")
+    lb0 = bc.State.window(s3.read())[0]
+    bc.cw_subset_ladder(s3, 6, k6, 60, 2, 60, bottom_up=True)
+    assert bc.State.window(s3.read()) == (9, 9)
+    assert all(s3.read()["unsat"][str(T)] == "xsat" for T in range(lb0, 9))
+    # bottom-up on the path stops at the first threshold without a proof
+    sp2 = bc.CutwidthState(str(tmp_path), "pathb__cw", 10, path)
+    sp2.record_labeling([3, 1, 2, 4, 5, 6, 7, 8, 9, 10], "test")
+    bc.cw_subset_ladder(sp2, 10, path, 60, 2, 60, bottom_up=True)
+    assert sp2.read()["unsat"] == {}
+
+
+def test_subset_decision_is_killed_at_the_time_limit():
+    import time
+    import pytest
+    pytest.importorskip("pysat")
+    import lattice_in_line.bandwidth_heuristics_benchmark as bhb
+    from lattice_in_line.cluster_edges import CLUSTER_EDGES
+    # a proof that takes CaDiCaL about a minute; python-sat cannot interrupt
+    # CaDiCaL, so the limit has to hold through the process kill
+    _nodes, edges = bhb.normalize_edges(CLUSTER_EDGES["hyperkagome96_2x2x2"])
+    t0 = time.time()
+    job = (96, sorted(edges), 38, 27, True, None)
+    out = list(bc._subset_jobs([job], 1, 3, set()))
+    assert out == [(job, "UNKNOWN", None)] and time.time() - t0 < 20
+    # decisions that finish in time are reported with their verdicts
+    k6 = [(i, j) for i in range(6) for j in range(i + 1, 6)]
+    jobs = [(6, k6, 3, T, True, None) for T in (8, 9)]
+    out = {job[3]: (verdict, b) for job, verdict, b in bc._subset_jobs(jobs, 2, 60, set())}
+    assert out == {8: ("UNSAT", None), 9: ("SAT", 9)}
+    # a size the caller has marked as decided is not started
+    assert list(bc._subset_jobs(jobs, 2, 60, {3})) == []
+
+
+def test_subset_orders_are_permutations_and_label_independent():
+    import random
+    import lattice_in_line.bandwidth_heuristics_benchmark as bhb
+    from lattice_in_line.cluster_edges import CLUSTER_EDGES
+    from lattice_in_line.permutations_sat_cw import CUSTOM_PERMUTATIONS
+    name = "hyperkagome48_2x2x1"
+    _nodes, edges = bhb.normalize_edges(CLUSTER_EDGES[name])
+    n = 48
+    lab = [CUSTOM_PERMUTATIONS[name][v] + 1 for v in range(n)]
+    orders = bc.subset_orders(n, edges, lab)
+    for site_order, order in orders:
+        assert sorted(site_order) == list(range(n))
+        assert sorted(map(sorted, order)) == sorted(map(sorted, edges))
+    # clique walk: the three bonds of every triangle are adjacent
+    walk = orders[1][1]
+    for i in range(0, len(walk), 3):
+        assert len({x for e in walk[i:i + 3] for x in e}) == 3
+    # both orders give the same verdicts as the plain order
+    for k, T in ((10, 15), (12, 15), (24, 15)):
+        ref = bc.pysat_solve(bc.build_cnf_subset(n, edges, k, T)[0], "glucose42", 60)[0]
+        for site_order, order in orders:
+            cl = bc.build_cnf_subset(n, order, k, T, site_order=site_order)[0]
+            assert bc.pysat_solve(cl, "glucose42", 60)[0] == ref
+    # relabelling the sites maps the layout order onto itself
+    p = list(range(n))
+    random.Random(3).shuffle(p)
+    redges = [(p[u], p[v]) for u, v in edges]
+    rlab = [0] * n
+    for v in range(n):
+        rlab[p[v]] = lab[v]
+    rs, ro = bc.subset_orders(n, redges, rlab)[0]
+    assert rs == [p[v] for v in orders[0][0]]
+    assert [sorted(e) for e in ro] == [sorted((p[u], p[v])) for u, v in orders[0][1]]
 
 
 def test_cutwidth_state_objective_and_range(tmp_path):

@@ -32,7 +32,7 @@ def _write(tmp_path):
 
 def _run(args, state_dir, path):
     return subprocess.run(
-        [sys.executable, "-m", "lattice_in_line.bandwidth_certifier", *args,
+        [sys.executable, "-m", "lattice_in_line.certifier", *args,
          "--edge-file", str(path), "--state-dir", str(state_dir)],
         capture_output=True, text=True, check=True).stdout
 

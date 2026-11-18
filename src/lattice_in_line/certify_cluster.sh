@@ -26,14 +26,23 @@
 #                 (a broken pynauty SIGILLs); 0 forces reversal, 1 forces orbit (auto)
 #   FINAL_SYM     symmetry in the final CNF            (reversal)
 #   MAX_ROUNDS    navigation rounds before giving up   (50)
+#   SUBSET_TIME   (cutwidth mode, unblocked) seconds per subset-proof decision
+#                 (300); the subset ladder runs between the heuristic and the
+#                 CP-SAT ladder and raises the lower bound. 0 skips it.
+#                 It runs one single-threaded SAT solver per core on PROCS cores
+#   SUBSET_BOTTOM_UP  1 = the subset ladder climbs from the lower bound, one
+#                 proof per unit, instead of stepping down from UB-1. For wide
+#                 windows, where the proofs near UB are out of reach          (0)
 #   SAT_TIME      cap (secs) for the final SAT cross-check (3600);
 #                 SAT_TIME=0 skips the cross-check entirely
+#   SAVE_DRAT     1 = archive Glucose's DRAT proof of every cross-checked
+#                 UNSAT next to the state file (can be large)           (0)
 #   POLISH_TIME   phase 6: minimize total interaction range at the certified
 #                 bandwidth (secs); POLISH_TIME=0 skips polishing     (3600)
 #   POLISH_ONLY   1 = (cutwidth mode) skip cw-run/cross-check and only re-polish
 #                 the existing layout in STATE_DIR. Resumable: each improving
 #                 layout is saved as it is found, so it continues a prior polish. (0)
-#   CERT          path to bandwidth_certifier.py       (./bandwidth_certifier.py)
+#   CERT          path to certifier.py       (./certifier.py)
 #   PYTHON        python interpreter                   (python3)
 #   PLAN_ONLY     1 = print the campaign plan and exit without running  (0)
 #   CONFIRM       1 = after the plan, ask for keyboard Y/n confirmation (Enter = yes)
@@ -44,8 +53,8 @@
 #                 MPS cut = the MPO bond dimension) instead of bandwidth. Same
 #                 certified machinery (SA UB + CP-SAT ladder + SAT cross-check);
 #                 state/artifacts tagged _cw so they never mix with bandwidth.
-#                 Note: cutwidth lower bounds are weak, so the window only closes
-#                 for small clusters (~n<=25-30); larger ones give a heuristic UB.
+#                 Note: the window closes where the subset proofs reach the
+#                 upper bound; otherwise the result is a certified window.
 #                 Setting BLOCK explicitly with MODE=cutwidth minimizes the
 #                 BLOCKED cutwidth (supersites of BLOCK vertices = the bond
 #                 dimension of the blocked MPO); MIN_INTRA/INTRA_PER_BLOCK apply
@@ -83,7 +92,7 @@ export PYTHONUNBUFFERED=1
 
 CLUSTER="${1:?usage: $0 CLUSTER_NAME}"
 PYTHON="${PYTHON:-python3}"
-CERT="${CERT:-./bandwidth_certifier.py}"
+CERT="${CERT:-./certifier.py}"
 DATA_DIR="${DATA_DIR:-$HOME/lattice_in_line_data}"
 STATE_DIR="${STATE_DIR:-$DATA_DIR/bw_run_${CLUSTER}}"
 SEED="${SEED:-1}"
@@ -125,6 +134,11 @@ GENERATOR="${GENERATOR:-./cluster_generator.py}"
 SEED_HEUR="${SEED_HEUR:-60}"
 SEED_OPT="${SEED_OPT:-120}"
 SAT_TIME="${SAT_TIME:-${KISSAT_TIME:-3600}}"
+SUBSET_TIME="${SUBSET_TIME:-300}"
+SUBSET_BOTTOM_UP="${SUBSET_BOTTOM_UP:-0}"
+SAVE_DRAT="${SAVE_DRAT:-0}"
+# --proof-out <file> for the cross-checks, only when SAVE_DRAT=1
+proof_out() { PROOF_OUT=(); if [[ "$SAVE_DRAT" == 1 ]]; then PROOF_OUT=(--proof-out "$1"); fi; }
 POLISH_TIME="${POLISH_TIME:-3600}"
 
 C() { "$PYTHON" "$CERT" "$@" --cluster "$CLUSTER" --state-dir "$STATE_DIR"; }
@@ -184,7 +198,7 @@ print_metrics() {
 import json, sys
 from lattice_in_line.cluster_edges import CLUSTER_EDGES
 from lattice_in_line.bandwidth_heuristics_benchmark import normalize_edges
-from lattice_in_line.bandwidth_certifier import bandwidth_of, cutwidth_of, total_range
+from lattice_in_line.certifier import bandwidth_of, cutwidth_of, total_range
 cluster, path = sys.argv[1], sys.argv[2]
 if cluster not in CLUSTER_EDGES:
     sys.exit(0)
@@ -236,9 +250,12 @@ print_plan() {
       log "  blocked   : supersites of $CW_BLOCK, hidden-bond constraints ${SS_TAG:-none}"
     fi
     log "  state dir : $STATE_DIR   (artifacts tagged _cw${CWTAG})"
-    log "  note      : cutwidth lower bounds are weak; window closes only for"
-    log "              small clusters (~n<=25-30), else a heuristic upper bound"
+    log "  note      : the window closes where the subset proofs reach the"
+    log "              upper bound; otherwise the result is a certified window"
     log "  phase 1  heuristic SA upper bound   : $(_dur "$TIME_HEUR")  (stall ${STALL}s)   CPUs: ${PROCS}  (parallel SA chains)"
+    if [[ "$CW_BLOCK" -le 1 ]]; then
+      log "  phase 2  subset-proof lower bound   : $(_budget "$SUBSET_TIME") per decision, cross-check $(_budget "$SAT_TIME")   CPUs: ${PROCS}  (one SAT solver each$([[ "$SUBSET_BOTTOM_UP" == 1 ]] && echo ", bottom-up"))"
+    fi
     log "  phase 4  CP-SAT decision ladder     : $(_dur "$TIME_PER_K") per k-decision, total cap $(_budget "$LADDER_TIME")   CPUs: ${WORKERS}  (solver threads)"
     log "  phase 5  SAT cross-check (if closed): $(_budget "$SAT_TIME")   CPUs: 2  (two independent solvers)"
     log "  phase 6  range polish at final cut  : $(_budget "$POLISH_TIME")   CPUs: ${WORKERS}"
@@ -316,12 +333,13 @@ if [[ "$MODE" == "ss" ]]; then
     else
       CNF="$STATE_DIR/${CLUSTER}_ss${BLOCK}${SS_TAG}_k${KDEC}.cnf"
       DRAT="$STATE_DIR/${CLUSTER}_ss${BLOCK}${SS_TAG}_k${KDEC}.drat"
+      proof_out "$DRAT"
       C ss-verify --block "$BLOCK" --k "$KDEC" --time "$SAT_TIME" \
-        --symmetry "$FINAL_SYM" --cnf-out "$CNF" --proof-out "$DRAT" \
+        --symmetry "$FINAL_SYM" --cnf-out "$CNF" ${PROOF_OUT[@]+"${PROOF_OUT[@]}"} \
         ${SS_FLAGS[@]+"${SS_FLAGS[@]}"} \
         > "$STATE_DIR/ss_verify${SS_TAG}_k${KDEC}.log" 2>&1 || true
       if grep -q 'recorded (xsat)' "$STATE_DIR/ss_verify${SS_TAG}_k${KDEC}.log"; then
-        log "cross-check passed (xsat); DRAT archived at $DRAT"
+        log "cross-check passed (xsat)$([[ "$SAVE_DRAT" == 1 ]] && echo "; DRAT archived at $DRAT")"
       else
         log "cross-check inconclusive; certification stands at cpsat level"
       fi
@@ -362,6 +380,9 @@ if [[ "$MODE" == "cutwidth" ]]; then
     # CP-SAT decision ladder. STALL feeds the heuristic; PROCS the SA pool.
     C cw-run --heur-time "$TIME_HEUR" --time-per-k "$TIME_PER_K" \
       --ladder-time "$LADDER_TIME" \
+      --subset-time "$SUBSET_TIME" --verify-time "$SAT_TIME" \
+      $([[ "$SUBSET_BOTTOM_UP" == 1 ]] && echo --subset-bottom-up) \
+      $([[ "$SAVE_DRAT" == 1 ]] && echo --drat) \
       --workers "$WORKERS" --procs "$PROCS" --stall "$STALL" --seed "$SEED" \
       --symmetry "$SYMMETRY" ${CWFLAGS[@]+"${CWFLAGS[@]}"}
   fi
@@ -385,16 +406,20 @@ if [[ "$MODE" == "cutwidth" ]]; then
     PROOF_LEVEL="$(proof_of "$KDEC")"
     if [[ "$PROOF_LEVEL" == "xsat" || "$PROOF_LEVEL" == "drat" ]]; then
       log "decisive k=$KDEC already verified at level '$PROOF_LEVEL'; skipping"
+    elif [[ "$PROOF_LEVEL" == "sat" ]]; then
+      log "decisive k=$KDEC is a subset proof by one SAT solver (level sat);"
+      log "  re-run cw-subset-lb with a larger --verify-time to cross-check it"
     elif [[ "${SAT_TIME%.*}" -le 0 ]]; then
       log "SAT cross-check skipped (SAT_TIME=0); certification stands at cpsat"
     else
       CNF="$STATE_DIR/${CLUSTER}_cw${CWTAG}_k${KDEC}.cnf"
       DRAT="$STATE_DIR/${CLUSTER}_cw${CWTAG}_k${KDEC}.drat"
+      proof_out "$DRAT"
       C cw-verify --k "$KDEC" --time "$SAT_TIME" --symmetry "$FINAL_SYM" \
-        --cnf-out "$CNF" --proof-out "$DRAT" ${CWFLAGS[@]+"${CWFLAGS[@]}"} \
+        --cnf-out "$CNF" ${PROOF_OUT[@]+"${PROOF_OUT[@]}"} ${CWFLAGS[@]+"${CWFLAGS[@]}"} \
         > "$STATE_DIR/cw_verify${CWTAG}_k${KDEC}.log" 2>&1 || true
       if grep -q 'recorded (xsat)' "$STATE_DIR/cw_verify${CWTAG}_k${KDEC}.log"; then
-        log "cross-check passed (xsat); DRAT archived at $DRAT"
+        log "cross-check passed (xsat)$([[ "$SAVE_DRAT" == 1 ]] && echo "; DRAT archived at $DRAT")"
       else
         log "cross-check inconclusive; certification stands at cpsat level"
       fi
@@ -516,12 +541,18 @@ if [[ "$CLOSED" -eq 1 ]]; then
     log "phase 5: independent SAT cross-check for the decisive k=$KDEC"
     CNF="$STATE_DIR/${CLUSTER}_k${KDEC}.cnf"
     DRAT="$STATE_DIR/${CLUSTER}_k${KDEC}.drat"
+    proof_out "$DRAT"
     C verify-unsat --k "$KDEC" --time "$SAT_TIME" --symmetry "$FINAL_SYM" \
-      --cnf-out "$CNF" --proof-out "$DRAT" \
+      --cnf-out "$CNF" ${PROOF_OUT[@]+"${PROOF_OUT[@]}"} \
       > "$STATE_DIR/verify_k${KDEC}.log" 2>&1 || true
     if grep -q 'proven infeasible (xsat)' "$STATE_DIR/verify_k${KDEC}.log"; then
       log "cross-check passed: CaDiCaL and Glucose both report UNSAT (proof level xsat)"
-      log "DRAT proof archived at $DRAT (third-party verifiable with drat-trim)"
+      if [[ "$SAVE_DRAT" == 1 ]]; then
+        log "DRAT proof archived at $DRAT (third-party verifiable with drat-trim)"
+      fi
+    elif grep -q 'skipped (memory)' "$STATE_DIR/verify_k${KDEC}.log"; then
+      log "cross-check skipped: $(grep -o 'the SAT formula.*' "$STATE_DIR/verify_k${KDEC}.log");"
+      log "certification stands at cpsat level"
     elif grep -q 'instance is SAT' "$STATE_DIR/verify_k${KDEC}.log"; then
       log "ERROR: python-sat found k=$KDEC SAT — contradicts CP-SAT. Investigate!"
     else
