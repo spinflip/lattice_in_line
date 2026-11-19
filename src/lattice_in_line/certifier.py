@@ -3144,8 +3144,10 @@ def cutwidth_flow_lb(n, edges, q=1):
           np.concatenate([col, np.full(m, nv - 1)]))), shape=(m, nv)).tocsr()
     cost = np.zeros(nv)
     cost[-1] = 1.0
+    print(f"[cw-flow-lb] solving the routing LP: {nv} variables, "
+          f"{n * n + m} constraints (HiGHS log follows)", flush=True)
     res = linprog(cost, A_ub=a_ub, b_ub=np.zeros(m), A_eq=a_eq, b_eq=b_eq,
-                  bounds=(0, None), method="highs")
+                  bounds=(0, None), method="highs", options={"disp": True})
     if res.status != 0:
         sys.exit(f"flow LP failed: {res.message}")
     f = np.maximum(res.x[:-1], 0.0)
