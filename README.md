@@ -152,6 +152,8 @@ decision ladder → SAT cross-check of the decisive UNSAT (only once the window 
 → polish, which minimizes the total interaction range while holding the cutwidth
 fixed. Each run ends by printing the layout's `bandwidth`, `cutwidth` and `avg_range`.
 
+One further stage is optional and sits outside the campaign: cw-flow-lb re-derives the congestion bound from the best possible routing rather than from shortest paths. It might be worth to try it on a cluster whose cutwidth window is still wide, and is described in the appendix of the paper.
+
 The congestion bound is what lifts the lower end of wide windows: if every vertex
 pair can exchange one unit of flow with at most `C` units on any edge, the middle cut
 of any ordering carries at least `floor(n/2)*ceil(n/2)/C` edges. `cw-run` applies it

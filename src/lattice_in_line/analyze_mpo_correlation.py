@@ -327,6 +327,12 @@ def plot_divergence(recs: List[Dict], rows: List[Dict], prefix: str,
                         (r["bw_cwopt"], r["cut_cwopt"]),
                         color=lab_col, xytext=(4, -2),
                         textcoords="offset points", fontsize=11)
+        elif r["bw_cwopt"] == bw_hi:
+            # the far-right outlier sits at the frame edge: label below-left
+            ax.annotate(r["cluster"].split("_")[0],
+                        (r["bw_cwopt"], r["cut_cwopt"]), color="0.35",
+                        xytext=(2, -8), textcoords="offset points",
+                        ha="right", va="top", fontsize=11)
     marker_legend = ax.legend(handles=[
         Line2D([], [], marker="o", color="w", markerfacecolor="tab:blue",
                markeredgecolor="k", label="bandwidth-optimal"),
