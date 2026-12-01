@@ -3,7 +3,7 @@
 This repo has two goals:
 
 1. Generate lattice graphs for density-matrix renormalization group (DMRG) computations (including visualization).
-2. Perform "lattice compilation", i.e. compute an optimal enumeration to best fit the 1D lattice geometry of DMRG.
+2. Perform "lattice compilation", i.e. compute an optimal enumeration (layout) to best fit the 1D tensor-network geometry of DMRG.
 
 The corresponding paper reference is: <https://arxiv.org/abs/2609.25384>
 
@@ -18,10 +18,11 @@ The entry point of 2. is `lil-certifier`, with additional wrappers around it:
 
 The import package is `lattice_in_line`.
 
-Lattice compilation runs a multi-stage CP-SAT campaign as described in the paper, attempting to certify the result. It can be run to optimize for the cutwidth (`MODE=cutwidth`, the default) or for the bandwidth (`MODE=plain`). In both cases, the secondary objective of the average interaction range is optimized as well. Cutwidth is the default and gives much better downstream DMRG performance for complex clusters.
+Lattice compilation runs a multi-stage CP-SAT campaign as described in the paper, attempting to certify the result. It can be run to optimize for the cutwidth (`MODE=cutwidth`, the default) or for the bandwidth (`MODE=plain`). In both cases, the secondary objective of the average interaction range is optimized as well. Cutwidth is the default because it gives much better downstream DMRG performance for complex clusters.
 
-The file `cluster_edges.py` is a datafile that holds the graph edges for various lattices from frustrated magnetism discussed in the paper.
-Similarly, the files `permutations_sat_cw.py` and `permutations_sat_bw.py` hold pre-computed site permutations (cutwidth-optimal and bandwidth-optimal, respectively).
+The file `cluster_edges.py` is a datafile that holds the graph edges for various lattices from frustrated magnetism discussed in the paper. Its companion `cluster_edges_NNN.py` holds the next-nearest-neighbour (J2) bonds of the same clusters under the same site numbering; it is generated from `cluster_edges.py` plus the generator rather than hand-edited, to reduce mistakes.
+
+The files `permutations_sat_cw.py` and `permutations_sat_bw.py` hold pre-computed site permutations (cutwidth-optimal and bandwidth-optimal, respectively).
 
 My workflow is:
 
@@ -59,7 +60,7 @@ Extras (declared in `pyproject.toml`):
 |---|---|---|
 | `plot` | matplotlib | lattice, ladder and analysis plots (otherwise skipped, coords/edges still emitted) |
 | `certify` | ortools, python-sat | CP-SAT decisions + independent SAT cross-check |
-| `orbits` | pynauty | orbit (Aut(G)) symmetry breaking (falls back to reversal if absent); increases performance |
+| `orbits` | pynauty | orbit (Aut(G)) symmetry breaking (falls back to reversal if absent); increases performance and is highly recommended |
 | `qubo` | scipy | SciPy's `reverse_cuthill_mckee`: the reference RCM used as the QUBO track's warm start and as the RCM baseline in the benchmarks. Without it both fall back to a pure-python Cuthill–McKee whose tie-breaking gives worse orderings (C60: cutwidth 16 instead of 13) |
 | `dev` | pytest | test suite |
 
@@ -116,24 +117,7 @@ Cell counts come from `--Nx/--Ny/--Nz`, or an arbitrary supercell from
   added to the filename for shells > 1. `--plot-permutation-file` draws the lattice
   in the ordering stored in a `permutations_*.py` table.
 
-## Cutwidth certification
-
-The cutwidth `c*` — the largest number of Hamiltonian edges crossing any cut of the
-MPS chain — is the quantity that sets the MPO bond dimension, so it is the default
-objective. A campaign aims to close the window `[LB, UB]` with (i) a layout of
-cutwidth `UB` and (ii) an infeasibility proof for `UB − 1`. Proofs come at three
-levels, all tracked in the state file:
-
-| Level | Meaning |
-|---|---|
-| `math` | combinatorial bounds (max degree, degree-sum prefix, spectral/Fiedler, routing congestion) — hand-checkable |
-| `cpsat` | CP-SAT INFEASIBLE verdict — trust the solver |
-| `sat` | one SAT solver (CaDiCaL) reports UNSAT on a subset proof that Glucose did not confirm in time |
-| `xsat` | two independent SAT solvers (CaDiCaL + Glucose) agree on UNSAT; the DRAT proof is archived on request (`SAVE_DRAT=1`) |
-
-Cutwidth lower bounds are weaker than bandwidth ones, so the window does not close for
-every cluster; where it stays open the campaign still returns the best layout it
-found, with the window reported honestly.
+## SAT campaign: useful information
 
 The campaign scripts wrap the whole workflow. They live in the package directory and
 append to their logs:
@@ -146,41 +130,22 @@ cd src/lattice_in_line
 MODE=plain ./certify_large.sh pyrochlore128 # bandwidth campaign instead
 ```
 
-Phases: structural lower bounds → simulated-annealing upper bound → subset-proof
-lower bound → alternating CP-SAT
-decision ladder → SAT cross-check of the decisive UNSAT (only once the window closes)
-→ polish, which minimizes the total interaction range while holding the cutwidth
-fixed. Each run ends by printing the layout's `bandwidth`, `cutwidth` and `avg_range`.
+Knobs for the campaign (environment variables; all times in seconds):
 
-One further stage is optional and sits outside the campaign: cw-flow-lb re-derives the congestion bound from the best possible routing rather than from shortest paths. It might be worth to try it on a cluster whose cutwidth window is still wide, and is described in the appendix of the paper.
-
-The congestion bound is what lifts the lower end of wide windows: if every vertex
-pair can exchange one unit of flow with at most `C` units on any edge, the middle cut
-of any ordering carries at least `floor(n/2)*ceil(n/2)/C` edges. `cw-run` applies it
-with shortest-path routing (instant). `cw-flow-lb` solves an LP for the optimal
-routing, which is stronger on anisotropic clusters (trillium48_3x2x2: 24 -> 29); it
-needs SciPy (the `qubo` or `all` extra) and takes seconds for small clusters and hours for n ~ 300 (n*2|E| variables).
-
-The subset proofs (`cw-subset-lb`, or `cw-run --subset-time`) do most of the closing.
-The first `k` sites of any ordering form a `k`-subset, so if no `k`-subset has at most
-`T` boundary edges, the cutwidth is at least `T + 1`. That question is a small SAT
-problem (one variable per site and per edge, two cardinality constraints). The ladder
-steps `T` down from `UB - 1`, tries every size `k` in `[n/5, n/2]` in parallel with
-CaDiCaL and stops at the first UNSAT, which Glucose then re-solves. With
-`cw-subset-lb --drat` the CNF and Glucose's DRAT proof are archived next to the state
-file as `<state>_subset_c<T>_k<k>` (tens to hundreds of MB each); `--start T` begins the
-ladder at a lower threshold, which is cheaper when the window is wide, and
-`--bottom-up` (`SUBSET_BOTTOM_UP=1` in the campaign, the default of
-`certify_large.sh`) climbs from the lower bound one proof at a time until a threshold
-yields none. Each decision runs in its own process and is killed at its time limit. With
-`pynauty`, one site is fixed whenever the graph is vertex-transitive, which speeds the
-proofs up considerably. Only the plain (unblocked) cutwidth is supported. The ladder
-keeps no progress of its own: an interrupted run repeats it, but every proven bound
-is already in the state file.
-
-Useful knobs (environment variables): `CPUS` (peak cores), `MODE`, `SEED`,
-`TIME_HEUR`, `SUBSET_TIME` (per subset decision, `0` skips), `SUBSET_BOTTOM_UP`, `TIME_PER_K`, `LADDER_TIME`, `POLISH_TIME`, `SAT_TIME=0` to skip the
-cross-check, `PLAN_ONLY=1` to print the plan and exit, `YES=1` to skip the prompt.
+| Variable | Meaning |
+|---|---|
+| `CPUS` | peak cores, small default 8, large default 32 |
+| `MODE` | cutwidth or plain |
+| `SEED` | default: 1 |
+| `TIME_HEUR` | for simulated annealing; default: 3600 |
+| `SUBSET_TIME` | per subset decision, `0` skips; default: 300 |
+| `SUBSET_BOTTOM_UP` | 1 = climb from the lower bound instead of stepping down from UB-1; default: 0 |
+| `TIME_PER_K` | CP-SAT ladder decision time, default: 14400 |
+| `LADDER_TIME` | total wallclock cap for ladder; default: 14400; set 0 for unlimited |
+| `POLISH_TIME` | wallclock cap for the average interaction range; default: 3600; set 0 to skip |
+| `SAT_TIME` | wallclock time for independent CaDiCaL/Glucose cross-check; default=3600; set 0 to skip |
+| `PLAN_ONLY` | set 1 for a dry run |
+| `YES` | set 1 to skip the yes/no confirmation |
 
 State lives under **`~/lattice_in_line_data/`** by convention: one JSON per cluster in
 `cw_run_<cluster>/` (`bw_run_<cluster>/` for bandwidth), with the campaign log as
@@ -188,7 +153,7 @@ State lives under **`~/lattice_in_line_data/`** by convention: one JSON per clus
 under a lock, so runs are resumable and many jobs can proceed in parallel across
 seeds / k-values / machines.
 
-Driving it by hand is possible too: `cw-run`, `cw-flow-lb`, `cw-subset-lb`, `cw-decide`, `cw-cnf`, `cw-verify`,
+Running parts of the campaign by hand is possible too: `cw-run`, `cw-flow-lb`, `cw-subset-lb`, `cw-decide`, `cw-cnf`, `cw-verify`,
 `cw-polish`, `cw-export` for cutwidth; `info`, `heuristic`, `optimize`, `ladder`,
 `decide`, `cnf`, `verify-unsat`, `polish`, `status`, `export` for bandwidth; plus the
 `lex-*` (lexicographic J1→J2), `w-*` (weighted), `h2-*` and `ss-*` (supersite)
